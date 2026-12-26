@@ -136,7 +136,8 @@ export function openSetup() {
       if (Math.min(d.rest1, d.rest2) < 0) return err(`That plans ${money(-Math.min(d.rest1, d.rest2), { mask: false })} more per paycheck than you take home. Lower an amount above.`);
       const today = todayISO();
       const cfg = doc.config;
-      Object.assign(cfg.profile, { schedule: d.schedule, tax: d.tax });
+      // The plan covers this whole month (so its budget is right), but paydays before today aren’t owed.
+      Object.assign(cfg.profile, { schedule: d.schedule, tax: d.tax, startedOn: today });
       cfg.incomes = [{ id: newId('i'), label: 'My job', from: today.slice(0, 8) + '01', annualGrossCents: d.gross, deferralRate: d.def, matchRate: d.match, otherPreTaxDeductionsCents: 0, actualTakeHomeCents: d.stub }];
       cfg.buckets = [
         ...(d.bills ? [{ id: 'bills', label: 'Rent & bills', kind: 'expense', color: 6, purpose: 'Rent, utilities and other fixed costs' }] : []),

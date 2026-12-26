@@ -43,7 +43,7 @@ export function planView(m) {
     ${m.pastPaydays.length ? `<button class="chip" data-action="paycheck-history" aria-label="All past paychecks">${ICON.clock.replace('<svg', '<svg width="15" height="15" style="display:inline-block;vertical-align:-2px"')} Past</button>` : ''}
     ${list.map(p => {
       const open = m.unsent.some(u => u.date === p.date);
-      const mark = p.date >= m.today ? '' : open ? ' •' : ' ✓';
+      const mark = p.date >= m.today || p.date < m.startedOn ? '' : open ? ' •' : ' ✓';
       return `<button class="chip${p.date === sel.date ? ' on' : ''}" data-action="pick-paycheck" data-date="${p.date}">${esc(fmtDate(p.date))}${mark}</button>`;
     }).join('')}</div>`;
   const after = () => {
@@ -72,7 +72,8 @@ export function planView(m) {
     </div>
     ${plan.lines ? stackBar(lines.filter(l => l.cents > 0).map(l => ({ cents: l.cents, color: bucketColor(bucket(l.bucketId)), label: bucket(l.bucketId)?.label })), { tall: true }) : ''}
     <div class="small ink2 mt8">${plan.phase ? `${esc(plan.phase.label)}${plan.extended ? ' (continuing past its end date)' : ''}` : 'No plan phase covers this date — everything goes to the residual bucket.'}</div>
-    ${past && plan.lines ? `<div class="small muted">You sent ${money(sentTotal)} of this paycheck${open.length ? ` · ${money(open.reduce((a, l) => a + l.leftCents, 0))} still to go` : ''}.</div>` : ''}
+    ${past && plan.lines && sel.date < m.startedOn && !sentTotal ? '<div class="small muted">From before you set up your plan, so there’s nothing to catch up on.</div>'
+      : past && plan.lines ? `<div class="small muted">You sent ${money(sentTotal)} of this paycheck${open.length ? ` · ${money(open.reduce((a, l) => a + l.leftCents, 0))} still to go` : ''}.</div>` : ''}
   </div>`;
 
   if (plan.error) html += notice({ icon: ICON.alert, text: esc(plan.error), actions: '<button class="btn small" data-action="edit-phases">Fix plan</button>' });
