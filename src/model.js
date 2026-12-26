@@ -169,10 +169,13 @@ export function buildModel(today) {
   const planStart = [...config.phases.map(p => p.startDate), ...doc.contributions.map(c => c.paycheck).filter(Boolean)].sort()[0];
   const pastPaydays = hasIncome && planStart && planStart < today ? paydaysBetween(planStart, addDays(today, -1)) : [];
 
-  // Recent paychecks with transfers not sent yet, or only partly sent (only ones covered by your plan).
+  // Recent paychecks with transfers not sent yet, or only partly sent (only ones covered by your plan,
+  // and not paydays from before the guided setup: that money was already spent or saved some other way).
   const unsent = [];
+  const startedOn = config.profile?.startedOn || '';
   if (hasIncome) {
     for (const pd of recentPaydays) {
+      if (pd.date < startedOn) continue;
       const plan = pastPlan(pd);
       if (!plan.lines || !plan.phase || plan.extended) continue;
       const open = openLines(plan.lines);
@@ -220,7 +223,7 @@ export function buildModel(today) {
   return {
     catalog, cards, cardPrefs: doc.cardPrefs || {},
     today, config, buckets, bucketById, periods, accountValues, balances, nw, ytd, phaseErrors,
-    hasIncome, hasData, projection, planFor, next, upcoming, recentPaydays, pastPaydays, unsent, catchUp, whatIf, tryConfig, burn, runway, goals, liveTickers,
+    hasIncome, hasData, projection, planFor, next, upcoming, recentPaydays, pastPaydays, startedOn, unsent, catchUp, whatIf, tryConfig, burn, runway, goals, liveTickers,
     quoteTime: latestQuoteTime(liveTickers),
     monthBudget: month => monthlyBudget(config, month),
     /** What the plan sends a bucket in a month, counting money moved between months. */
