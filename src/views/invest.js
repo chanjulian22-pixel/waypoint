@@ -1,0 +1,1002 @@
+import { doc, ui, saveUi, save, newId } from '../store.js';
+import { meter, stackBar, chart } from '../charts.js';
+import { money, compact, shares, pct, fmtDate, fmtMonth, timeAgo, esc, ICON, openSheet, toast, todayISO, $ } from '../ui.js';
+import { priceOf, prices } from '../prices.js';
+import { rebalance, sleeveWeights } from '../domain/rebalance.js';
+import { dividendsInYear, dividendCheckMonth, divFreq, fundsDue, DEFAULT_DIV_FREQ } from '../domain/dividends.js';
+import { applyBuys, undoBuys, applyDividend, undoDividend, accountReturns } from '../domain/holdings.js';
+import { parseCents } from '../domain/money.js';
+import { addMonths, addDays, monthsBetween, monthEnd } from '../domain/dates.js';
+import { openLines } from '../domain/paychecks.js';
+import { payrollK401 } from '../domain/balances.js';
+import { bucketColor, notice } from './common.js';
+
+const normTicker = t => { const s = String(t ?? '').trim().toUpperCase().replace(/\s+/g, ''); return /^[A-Z0-9][A-Z0-9.\-]{0,14}$/.test(s) ? s : ''; };
+const parseShares = v => { const s = String(v ?? '').replace(/[,\s]/g, ''); return s === '' ? NaN : Number(s); };
+const rerender = () => window.dispatchEvent(new Event('ledger:render'));
+const FREQ_LABEL = { monthly: 'pays monthly', quarterly: 'pays Mar · Jun · Sep · Dec', none: 'no dividends' };
+
+/** The investment account a bucket's money lands in, when that account tracks holdings. */
+export function liveAccountFor(bucketId) {
+  const b = doc.config.buckets.find(x => x.id === bucketId);
+  const id = b?.account || b?.heldIn;
+  const a = id && doc.accounts.find(x => x.id === id);
+  return a && a.holdings.length ? a : null;
+}
+
+/**
+ * A transfer marked as sent, filed under its paycheck. Sent before payday (e.g. buying early on a dip)?
+ * It's dated today — when the money actually moved. Money headed to an investment account waits
+ * there as cash until you log the buy.
+ */
+export function addSent(paycheck, bucketId, cents) {
+  const today = todayISO();
+  const c = { id: newId('c'), bucketId, date: paycheck > today ? today : paycheck, cents, paycheck, at: Date.now() };
+  if (liveAccountFor(bucketId)) c.pendingBuy = true;
+  doc.contributions.push(c);
+  return c;
+}
+
+/** Paycheck transfers into this account that haven't gone out yet, or only partly: recent paychecks
+ *  and the next few. A buy logged from the account can be paid with one of these. */
+function openTransfersInto(m, a) {
+  const ids = new Set(m.buckets.filter(b => b.account === a.id || b.heldIn === a.id).map(b => b.id));
+  const out = [];
+  for (const pd of [...m.recentPaydays, ...m.upcoming.slice(0, 3)]) {
+    const plan = m.planFor(pd);
+    if (!plan.lines || (pd.date < m.today && (!plan.phase || plan.extended))) continue;
+    for (const l of openLines(plan.lines)) if (ids.has(l.bucketId)) out.push({ key: `${pd.date}|${l.bucketId}`, date: pd.date, bucketId: l.bucketId, leftCents: l.leftCents, partial: l.state === 'partial' });
+  }
+  return out;
+}
+
+/** Transfers marked as sent into an account that haven't been logged as buys yet. */
+export const pendingBuys = acctId => doc.contributions
+  .filter(c => c.pendingBuy && liveAccountFor(c.bucketId)?.id === acctId)
+  .sort((x, y) => x.date.localeCompare(y.date));
+
+/** Your money vs. returns for an account (needs a price and cost basis for every fund). */
+export function returnsFor(a, today) {
+  const positions = a.holdings.filter(h => h.shares > 0).map(h => {
+    const p = priceOf(h.ticker, doc.tickerMeta);
+    return { ticker: h.ticker, valueCents: p ? Math.round(h.shares * p.cents) : NaN, costCents: h.costCents };
+  });
+  const pending = pendingBuys(a.id).filter(c => c.date <= today).reduce((s, c) => s + c.cents, 0);
+  const income = (a.incomeCents || 0) + (doc.dividends || []).filter(d => d.accountId === a.id).reduce((s, d) => s + d.cents, 0);
+  return accountReturns({ positions, otherCents: (a.cash || 0) + pending, incomeCents: income });
+}
+
+/** This month's dividend check, while it's open (the 28th through the 10th) and not done yet. */
+export function dividendCheck(m) {
+  const month = dividendCheckMonth(m.today);
+  if (!month || doc.dividendChecks?.[month]) return null;
+  const funds = fundsDue({ accounts: doc.accounts, tickerMeta: doc.tickerMeta, month });
+  return funds.length ? { month, funds } : null;
+}
+
+/** Remove a sent transfer, undoing any buys logged against it. */
+export function removeContribution(c) {
+  if (c.buyIds?.length) {
+    const buys = doc.purchases.filter(p => c.buyIds.includes(p.id));
+    const a = doc.accounts.find(x => x.id === buys[0]?.accountId);
+    if (a) {
+      const r = undoBuys({ holdings: a.holdings, cash: a.cash, buys, cashDeltaCents: c.cashDeltaCents, leftoverCents: c.leftoverCents || 0 });
+      a.holdings = r.holdings;
+      a.cash = r.cash;
+    }
+    doc.purchases = doc.purchases.filter(p => !c.buyIds.includes(p.id));
+  }
+  doc.contributions = doc.contributions.filter(x => x !== c);
+}
+
+export function investView(m) {
+  const liveAccts = doc.accounts.map(a => ({ a, v: m.accountValues[a.id], bucket: m.buckets.find(b => b.account === a.id) }));
+  const day = liveAccts.reduce((s, x) => s + (x.v.hasPositions ? x.v.dayCents : 0), 0);
+  const base = m.nw.invested - day;
+  const year = Number(m.today.slice(0, 4));
+  const divYear = dividendsInYear(doc.dividends, year);
+  // Put in vs returns, across every account where it's known
+  const rets = doc.accounts.filter(a => a.holdings.length).map(a => returnsFor(a, m.today));
+  const knownRets = rets.filter(r => r.known);
+  const totIn = knownRets.reduce((s, r) => s + r.investedCents, 0);
+  const totRet = knownRets.reduce((s, r) => s + r.returnCents, 0);
+  let html = `<section class="hero">
+    <div class="eyebrow">Invested</div>
+    <div class="hero-value">${money(m.nw.invested)}</div>
+    <div class="hero-sub">${day ? `<span class="delta ${day >= 0 ? 'good' : 'bad'}">${day >= 0 ? ICON.up : ICON.down}${money(Math.abs(day))} (${pct(base > 0 ? Math.abs(day) / base : 0, 2)})</span><span>today</span>` : ''}
+      ${divYear ? `<span>· ${money(divYear)} dividends in ${year}</span>` : ''}
+      <span class="muted small">${prices.refreshing ? 'Updating prices…' : m.quoteTime ? `Prices as of ${new Date(m.quoteTime * 1000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}${prices.lastRefresh ? ` · ${timeAgo(prices.lastRefresh)}` : ''}` : ''}</span></div>
+  </section>`;
+  html += goalCard(m);
+  html += insightsCard(m);
+  html += accountValuesCard(m);
+  if (knownRets.length) {
+    const byAcct = doc.accounts.filter(a => a.holdings.length).map(a => ({ a, r: returnsFor(a, m.today) })).filter(x => x.r.known);
+    html += `<div class="card">
+      <div class="card-h"><h2>Your money vs. returns</h2><span class="small muted">${knownRets.length < rets.length ? `${knownRets.length} of ${rets.length} accounts` : 'all accounts'}</span></div>
+      <div class="tiles" style="margin-bottom:4px">
+        <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label"><span class="dot" style="background:var(--s1)"></span>You put in</div><div class="tile-value">${money(totIn, { whole: true })}</div></div>
+        <div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label"><span class="dot" style="background:var(--s3)"></span>Returns</div><div class="tile-value ${totRet >= 0 ? 'good' : 'bad'}">${money(totRet, { whole: true, sign: true })}</div><div class="tile-note">${pct(totIn > 0 ? totRet / totIn : 0, 1, { sign: true })} overall</div></div>
+      </div>
+      <div class="between mt16" style="margin-bottom:2px"><span style="font-weight:650">By account</span>
+        <span class="chart-legend" style="margin:0"><span><i class="box" style="background:var(--s1)"></i>Put in</span><span><i class="box" style="background:var(--s3)"></i>Returns</span></span></div>
+      ${accountBars(byAcct)}
+      <div style="font-weight:650;margin:14px 0 8px">Over time</div>
+      ${historyChart(m, totIn, totRet, knownRets.length === rets.length)}
+      ${knownRets.length < rets.length ? '<p class="note mt12" style="margin-bottom:0">Add cost basis on the other accounts to include them.</p>' : ''}
+    </div>`;
+  }
+  if (!prices.key) html += notice({ icon: ICON.info, text: '<strong>Connect live prices.</strong> Add your free Finnhub API key to value your holdings.', actions: '<button class="btn small primary" data-action="settings-prices">Add key</button>' });
+  else if (prices.keyRejected) html += notice({ icon: ICON.alert, text: 'Finnhub rejected your API key.', actions: '<button class="btn small" data-action="settings-prices">Check key</button>' });
+  const check = dividendCheck(m);
+  if (check) html += notice({ icon: ICON.coins, text: `<strong>Dividend check for ${esc(fmtMonth(check.month, { year: false }))}.</strong> ${esc(check.funds.map(f => f.ticker).join(', '))} paid this month — log the reinvestments from your brokerage.`, actions: `<button class="btn small primary" data-action="dividend-check" data-month="${check.month}">Log dividends</button>` });
+
+  for (const { a, v, bucket } of liveAccts) html += accountCard(m, a, v, bucket);
+  html += `<button class="btn block" data-action="add-account">${ICON.plus}Add account</button>`;
+  return { title: 'Invest', html, refresh: true };
+}
+
+function accountCard(m, a, v, bucket) {
+  const bal = bucket ? m.balances[bucket.id] : null;
+  const usesLive = v.hasPositions;
+  const pending = pendingBuys(a.id);
+  const pendingTotal = pending.filter(c => c.date <= m.today).reduce((s, c) => s + c.cents, 0); // same rule as net worth
+  const value = usesLive ? v.cents + pendingTotal : bal?.cents ?? 0;
+  const rows = a.holdings.map(h => {
+    const p = priceOf(h.ticker, doc.tickerMeta);
+    return { h, p, value: p ? Math.round(h.shares * p.cents) : null };
+  }).sort((x, y) => (y.value ?? -1) - (x.value ?? -1));
+  const limitLine = bucket && bucket.kind === 'limited' ? (() => {
+    const g = m.goals().find(g => g.bucket.id === bucket.id);
+    return g ? `<div class="mt12">${meter(g.current / g.target, { color: bucketColor(bucket), thin: true })}<div class="meter-legend"><span>${g.year} contributions ${money(g.current, { whole: true })} of ${money(g.target, { whole: true })}</span><span>${g.eta === 'done' ? 'Maxed ✓' : `${money(g.target - g.current, { whole: true })} left`}</span></div></div>` : '';
+  })() : '';
+
+  let html = `<div class="card flush">
+    <div class="card-h" style="align-items:center">
+      <div class="row-flex" style="gap:8px">${bucket ? `<span class="dot" style="background:${bucketColor(bucket)}"></span>` : ''}<h2>${esc(a.name)}</h2></div>
+      <button class="link" data-action="edit-account" data-id="${esc(a.id)}">Edit${ICON.chevR}</button>
+    </div>
+    <div style="padding:0 18px 6px">
+      <div class="between" style="align-items:flex-end"><div class="big">${money(value)}</div>
+        ${usesLive && v.dayCents ? `<span class="delta ${v.dayCents >= 0 ? 'good' : 'bad'} small">${v.dayCents >= 0 ? ICON.up : ICON.down}${money(Math.abs(v.dayCents))}</span>` : ''}</div>
+      <div class="small muted">${usesLive ? (bucket ? `Live value · counts as ${esc(bucket.label)}${bal?.carvedCents ? ` (${money(bal.cents)} after ${money(bal.carvedCents)} for ${esc(bal.carvedFor.map(id => m.bucketById[id]?.label).join(', '))})` : ''}` : 'Live value · not linked to a bucket, so not in net worth') : bal ? (bal.source === 'none' ? 'No balance yet — add holdings for a live value' : `From your last balance${bal.snapshotDate ? ` (${esc(fmtDate(bal.snapshotDate))})` : ''} + transfers since — add holdings for a live value`) : 'Add holdings to value this account'}</div>
+      ${limitLine}
+      ${rows.length ? returnsBlock(m, a) : ''}
+    </div>`;
+  if (rows.length) {
+    html += `<div class="rows plain" style="margin:0">${rows.map(({ h, p, value: hv }) => {
+      const label = doc.tickerMeta[h.ticker]?.label;
+      return `<button class="row" data-action="edit-holding" data-acct="${esc(a.id)}" data-ticker="${esc(h.ticker)}">
+        <span class="row-main"><span class="row-title" style="display:block">${esc(h.ticker)}${label ? ` <span class="muted" style="font-weight:400">${esc(label)}</span>` : ''}</span>
+          <span class="row-sub" style="display:block">${shares(h.shares)} sh${p ? ` × ${money(p.cents, { mask: false })}` : ''}</span></span>
+        <span class="row-end">${p && Number.isInteger(h.costCents) ? `<span class="v" style="display:block">${money(hv)}</span><span class="s" style="display:block;color:var(--${hv - h.costCents >= 0 ? 'good' : 'bad'})">${money(hv - h.costCents, { sign: true })} (${pct(h.costCents > 0 ? (hv - h.costCents) / h.costCents : 0, 1, { sign: true })})</span>`
+          : p ? `<span class="v" style="display:block">${money(hv)}</span><span class="s" style="display:block;${p.live ? `color:var(--${p.changeCents >= 0 ? 'good' : 'bad'})` : ''}">${p.live ? pct(p.changePct, 2, { sign: true }) + ' today' : 'manual price'}</span>`
+          : `<span class="v muted" style="display:block">—</span><span class="s" style="display:block">${prices.refreshing ? 'loading' : 'no price'}</span>`}</span>
+      </button>`;
+    }).join('')}
+    ${a.cash ? `<button class="row" data-action="edit-cash" data-acct="${esc(a.id)}"><span class="row-main"><span class="row-title" style="display:block">Cash</span><span class="row-sub" style="display:block">not invested yet</span></span><span class="row-end"><span class="v">${money(a.cash)}</span></span></button>` : ''}
+    ${pending.map(c => `<button class="row" data-action="log-buy" data-acct="${esc(a.id)}" data-contrib="${esc(c.id)}">
+      <span class="row-main"><span class="row-title" style="display:block">Waiting to be logged</span><span class="row-sub" style="display:block">${esc(fmtDate(c.date))} transfer to ${esc(m.bucketById[c.bucketId]?.label)}</span></span>
+      <span class="row-end"><span class="v" style="display:block">${money(c.cents)}</span><span class="s" style="display:block;color:var(--ink)">Log buy ›</span></span>
+    </button>`).join('')}
+    ${historyRow(m, a)}
+    </div>`;
+  }
+  html += rows.length
+    ? `<div style="padding:8px 18px 12px;display:flex;gap:8px;flex-wrap:wrap"><button class="btn small" data-action="log-buy" data-acct="${esc(a.id)}">${ICON.plus}Buy</button><button class="btn small" data-action="log-dividend" data-acct="${esc(a.id)}">${ICON.plus}Dividend</button><button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Fund</button></div>`
+    : `<div style="padding:8px 18px 12px;display:flex;gap:8px"><button class="btn small" data-action="add-holding" data-acct="${esc(a.id)}">${ICON.plus}Holding</button>${a.cash ? '' : `<button class="btn small" data-action="edit-cash" data-acct="${esc(a.id)}">${ICON.plus}Cash</button>`}</div>`;
+
+  if (a.targets?.length) {
+    const positions = rows.filter(r => r.value != null).map(r => ({ ticker: r.h.ticker, valueCents: r.value }));
+    const w = sleeveWeights({ positions, sleeves: a.targets });
+    html += `<div style="padding:4px 18px 8px;border-top:1px solid var(--hairline)">
+      <div class="between" style="padding:12px 0 6px"><span style="font-weight:650">Target mix</span><span class="small muted">bar = now · tick = target</span></div>
+      ${w.map(s => `<div style="padding:6px 0">
+        <div class="between small" style="margin-bottom:6px"><span style="font-size:14.5px">${esc(s.label)} <span class="muted">${esc(s.tickers.join(' + '))}</span></span>
+        <span class="num ink2">${positions.length ? pct(s.currentPct, 1) : '—'} <span class="muted">/ ${pct(s.targetPct, 0)}</span></span></div>
+        ${meter(s.currentPct, { color: 'var(--s1)', pace: s.targetPct, thin: true })}
+      </div>`).join('')}
+      ${rebalanceBox(m, a, positions, bucket)}
+    </div>`;
+  }
+  return html + '</div>';
+}
+
+// ---------------------------------------------------------------- road to the goal
+const equityIds = m => m.buckets.filter(b => b.assetClass === 'equity').map(b => b.id);
+const sumOf = (ids, obj) => ids.reduce((s, id) => s + (obj?.[id] || 0), 0);
+function inWords(months) {
+  if (months <= 0) return 'this month';
+  const y = Math.floor(months / 12), mo = months % 12;
+  return `in ${y ? `${y} yr${mo ? ' ' : ''}` : ''}${mo ? `${mo} mo` : ''}`;
+}
+
+/** Progress to an invested-money goal ($100K by default): where you are, the path so far, and the plan's path to it. */
+function goalCard(m) {
+  const goal = doc.config.investGoalCents || 10000000;
+  const ids = equityIds(m);
+  const inv = m.nw.invested;
+  const proj = m.projection(120);
+  const hit = proj?.points.find(p => sumOf(ids, p.byBucket) >= goal);
+  const hitNoGrowth = proj?.points.find(p => sumOf(ids, p.principalByBucket) >= goal);
+  const reached = inv >= goal;
+  const end = hit ? [addMonths(hit.date, 3), addMonths(m.today, 12)].sort().pop() : addMonths(m.today, 60);
+  const actual = [...doc.history.filter(h => h.date < m.today && h.byBucket).map(h => ({ x: h.date, y: sumOf(ids, h.byBucket) })), { x: m.today, y: inv }];
+  const projected = proj && !reached ? [{ x: m.today, y: inv }, ...proj.points.filter(p => p.date > m.today && p.date <= end).map(p => ({ x: p.date, y: sumOf(ids, p.byBucket) }))] : [];
+  const label = compact(goal, { mask: false });
+  return `<div class="card">
+    <div class="card-h"><h2>Road to ${esc(label)}</h2><button class="link" data-action="edit-invest-goal">Edit goal${ICON.chevR}</button></div>
+    <div class="between" style="align-items:flex-end;margin-bottom:10px">
+      <div><div class="big">${pct(Math.min(1, inv / goal), 1)}</div><div class="small ink2">of ${esc(label)} invested</div></div>
+      ${reached ? `<span class="pill good">${ICON.check}Reached</span>` : hit ? `<span class="pill">${ICON.flag}~${esc(fmtMonth(hit.date.slice(0, 7), { short: true }))}</span>` : ''}
+    </div>
+    ${meter(inv / goal, { color: 'var(--s1)' })}
+    <div class="meter-legend"><span>${money(inv, { whole: true })} invested</span><span>${reached ? 'Goal reached' : `${money(goal - inv, { whole: true })} to go`}</span></div>
+    ${actual.length + projected.length > 2 ? `<div class="mt16">${chart({
+      type: 'lines', height: 170, yZero: true, label: `Invested money over time and the plan's path to ${label}`,
+      todayX: projected.length ? m.today : null,
+      refLine: { y: goal, label: `${label} goal` },
+      series: [
+        { key: 'actual', label: 'Invested', color: 'var(--s1)', area: true, points: actual, endDot: m.today },
+        { key: 'plan', label: 'On plan', color: 'var(--s1)', dashed: true, points: projected },
+      ],
+      marks: hit && hit.date <= end ? [{ x: hit.date }] : [],
+      tooltip: ({ x, values }) => `<b>${esc(money(values[0].y, { whole: true }))}</b>${esc(fmtDate(x, { year: true }))}${x > m.today ? ' · on plan' : ''}`,
+    })}</div>
+    <div class="chart-legend"><span><i style="background:var(--s1)"></i>Invested</span>${projected.length ? '<span><i class="dash" style="color:var(--s1)"></i>On plan</span>' : ''}<span><i style="background:var(--ink-2)"></i>Goal</span></div>` : ''}
+    ${!reached && hit ? `<p class="note mt12" style="margin-bottom:0">On your plan you reach ${esc(label)} around <strong class="ink2">${esc(fmtMonth(hit.date.slice(0, 7)))}</strong> (${esc(inWords(monthsBetween(m.today, hit.date)))})${hitNoGrowth ? `. From contributions alone, with no market growth, around ${esc(fmtMonth(hitNoGrowth.date.slice(0, 7)))}` : ''}.</p>` : ''}
+    <p class="note" style="margin:6px 0 0">Counts ${esc(m.buckets.filter(b => b.assetClass === 'equity').map(b => b.label).join(', '))}.</p>
+  </div>`;
+}
+
+// ---------------------------------------------------------------- key insights
+function insightsCard(m) {
+  const ids = equityIds(m);
+  const idSet = new Set(ids);
+  const year = m.today.slice(0, 4);
+  // What the plan puts into investments over the next 12 months (incl. 401(k) deferral + match)
+  const proj = m.projection(24);
+  const horizon = addMonths(m.today, 12);
+  let next12 = 0;
+  for (const p of proj?.paychecks || []) {
+    if (p.date > horizon) continue;
+    for (const l of p.lines) if (idSet.has(l.bucketId)) next12 += l.cents;
+    next12 += (p.deferralCents || 0) + (p.matchCents || 0);
+  }
+  const pace = Math.round(next12 / 12);
+  // What the market adds per month at each bucket's expected return
+  const growthMo = m.buckets.filter(b => idSet.has(b.id)).reduce((s, b) => s + Math.round((m.balances[b.id]?.cents || 0) * (Math.pow(1 + (b.expectedAnnualReturn || 0), 1 / 12) - 1)), 0);
+  // Put in this year: transfers to investment buckets + 401(k) payroll
+  let inYear = 0;
+  for (const c of doc.contributions) if (idSet.has(c.bucketId) && c.date.startsWith(year) && c.date <= m.today) inYear += c.cents;
+  const payroll = payrollK401(m.config.incomes, `${Number(year) - 1}-12-31`, m.today, m.periods);
+  inYear += payroll.deferral + payroll.match;
+  // Best fund by return since purchase (needs cost basis)
+  const eqAccounts = doc.accounts.filter(a => m.buckets.some(b => b.account === a.id && idSet.has(b.id)));
+  let best = null;
+  const mix = new Map();
+  for (const a of eqAccounts) {
+    for (const h of a.holdings) {
+      const p = priceOf(h.ticker, doc.tickerMeta);
+      if (!p || !(h.shares > 0)) continue;
+      const v = Math.round(h.shares * p.cents);
+      const group = (a.targets || []).find(s => s.tickers.includes(h.ticker))?.label || h.ticker;
+      mix.set(group, (mix.get(group) || 0) + v);
+      if (Number.isInteger(h.costCents) && h.costCents > 0) {
+        const r = (v - h.costCents) / h.costCents;
+        if (!best || r > best.pct) best = { ticker: h.ticker, pct: r, gain: v - h.costCents, account: a.name };
+      }
+    }
+  }
+  const divYear = dividendsInYear(doc.dividends, Number(year));
+  const mixTotal = [...mix.values()].reduce((s, v) => s + v, 0);
+  const groups = [...mix.entries()].sort((x, y) => y[1] - x[1]).map(([label, cents], i) => ({ label, cents, color: `var(--s${(i % 8) + 1})` }));
+  const tile = (label, value, note, cls = '') => `<div class="tile" style="box-shadow:none;background:var(--surface-2)"><div class="tile-label">${label}</div><div class="tile-value ${cls}">${value}</div><div class="tile-note">${note}</div></div>`;
+  const share = pace > 0 ? growthMo / pace : 0;
+  return `<div class="card">
+    <div class="card-h"><h2>Key insights</h2></div>
+    <div class="tiles" style="margin-bottom:0">
+      ${tile('Investing', `${money(pace, { whole: true })}/mo`, 'on your plan, next 12 months')}
+      ${tile('Market adds', `≈ ${money(growthMo, { whole: true })}/mo`, 'at your expected returns')}
+      ${tile(`Put in ${year}`, money(inYear, { whole: true }), 'transfers + 401(k) payroll')}
+      ${best ? tile('Best fund', `${esc(best.ticker)} ${pct(best.pct, 1, { sign: true })}`, `${money(best.gain, { whole: true, sign: true })} in ${esc(best.account)}`, best.pct >= 0 ? 'good' : 'bad')
+        : tile(`Dividends ${year}`, money(divYear), 'logged so far')}
+    </div>
+    ${pace > 0 ? `<p class="note mt12" style="margin-bottom:0">${share < 0.5
+      ? `Your contributions are doing most of the work: the market adds about <strong class="ink2">${money(growthMo, { whole: true })}</strong> a month against the <strong class="ink2">${money(pace, { whole: true })}</strong> you put in. That flips as the balance grows.`
+      : `The market now adds about ${pct(share, 0)} as much each month as you put in.`}</p>` : ''}
+    ${groups.length ? `<div class="between mt16" style="margin-bottom:8px"><span style="font-weight:650">Mix across all accounts</span><span class="small muted">${money(mixTotal, { whole: true })}</span></div>
+      ${stackBar(groups.map(g => ({ cents: g.cents, color: g.color, label: g.label })))}
+      <div class="legend">${groups.map(g => `<div class="legend-row"><span class="sw" style="background:${g.color}"></span><span class="lbl">${esc(g.label)}</span><span class="val">${pct(g.cents / mixTotal, 1)}<small>${money(g.cents, { whole: true })}</small></span></div>`).join('')}</div>` : ''}
+  </div>`;
+}
+
+function openGoalSheet() {
+  const goal = doc.config.investGoalCents || 10000000;
+  openSheet({
+    title: 'Investing goal', submitLabel: 'Save',
+    body: `<div class="amount-input"><span>$</span><input name="amount" inputmode="decimal" value="${(goal / 100).toFixed(0)}"></div>
+      <p class="note" style="text-align:center">How much you want invested across your Roth, taxable and 401(k).</p><p class="err" id="g-err"></p>`,
+    onSubmit: form => {
+      const c = parseCents(form.elements.amount.value);
+      if (!(c > 0)) { $('#g-err', form).textContent = 'Enter a goal amount.'; return false; }
+      if (c === 10000000) delete doc.config.investGoalCents; else doc.config.investGoalCents = c;
+      save(); rerender();
+    },
+  });
+}
+
+/**
+ * One line per investment account over time — from the daily history the app records (plus the
+ * balances imported from your spreadsheet) and today's live value. Colors follow each account's bucket.
+ */
+function accountValuesCard(m) {
+  const series = m.buckets.filter(b => b.account && doc.accounts.some(a => a.id === b.account)).map(b => {
+    const acct = doc.accounts.find(a => a.id === b.account);
+    const points = doc.history.filter(h => h.date < m.today && Number.isInteger(h.byBucket?.[b.id])).map(h => ({ x: h.date, y: h.byBucket[b.id] }));
+    const now = m.balances[b.id]?.cents;
+    if (Number.isInteger(now)) points.push({ x: m.today, y: now });
+    return { key: b.id, label: acct.name, color: bucketColor(b), points, endDot: m.today, now: now ?? 0 };
+  }).filter(s => s.points.some(p => p.y > 0));
+  if (!series.length) return '';
+  const dates = [...new Set(series.flatMap(s => s.points.map(p => p.x)))].sort();
+  const days = dates.length;
+  const total = series.reduce((a, s) => a + s.now, 0);
+  // Total across the accounts, carrying each account's last known value forward on days it has no point.
+  if (series.length > 1) {
+    const valueOn = (s, d) => { let v = 0; for (const p of s.points) if (p.x <= d) v = p.y; return v; };
+    series.unshift({ key: 'total', label: 'All accounts', color: 'var(--ink)', points: dates.map(d => ({ x: d, y: series.reduce((a, s) => a + valueOn(s, d), 0) })), endDot: m.today, now: total, isTotal: true });
+  }
+  return `<div class="card">
+    <div class="card-h"><h2>Account values</h2><span class="small muted">${money(total, { whole: true })} total</span></div>
+    ${days >= 2 ? chart({
+      type: 'lines', height: 180, yZero: true, label: 'Value of each investment account over time', series,
+      tooltip: ({ x, values }) => `<div>${esc(fmtDate(x, { year: true }))}</div>` + [...values].sort((p, q) => q.y - p.y).map(v =>
+        `<div class="k"><i style="background:${v.color}"></i><b style="display:inline">${esc(money(v.y, { whole: true }))}</b>&nbsp;<span style="opacity:.7">${esc(v.label)}</span></div>`).join(''),
+    }) : '<p class="note" style="margin:0 0 4px">The chart fills in as the app records one point a day.</p>'}
+    <div class="legend">${[...series].sort((p, q) => q.now - p.now).map(s => {
+      const first = s.points[0];
+      const change = first && first.x < m.today ? s.now - first.y : null;
+      return `<div class="legend-row"><span class="sw" style="background:${s.color};height:3px;border-radius:2px;width:14px"></span>
+        <span class="lbl"${s.isTotal ? ' style="font-weight:650"' : ''}>${esc(s.label)}${change != null ? `<small>${money(change, { whole: true, sign: true })} since ${esc(fmtDate(first.x, { year: true }))}</small>` : ''}</span>
+        <span class="val">${money(s.now)}<small>${s.isTotal ? 'sum of the lines' : `${pct(total ? s.now / total : 0, 0)} of total`}</small></span></div>`;
+    }).join('')}</div>
+  </div>`;
+}
+
+/** Part-to-whole: what you put in, and what it has earned on top (a loss shows as a gap). */
+function splitBar(inCents, retCents, { tall = true } = {}) {
+  return retCents >= 0
+    ? stackBar([{ cents: inCents, color: 'var(--s1)', label: 'You put in' }, { cents: retCents, color: 'var(--s3)', label: 'Returns' }], { tall })
+    : stackBar([{ cents: inCents + retCents, color: 'var(--s1)', label: 'Value' }, { cents: -retCents, color: 'var(--surface-3)', label: 'Loss' }], { tall });
+}
+
+/** One bar per account on a shared scale, so sizes compare: put in + returns. */
+function accountBars(list) {
+  if (!list.length) return '';
+  const max = Math.max(...list.map(x => Math.max(x.r.valueCents, x.r.investedCents)));
+  return list.sort((x, y) => y.r.valueCents - x.r.valueCents).map(({ a, r }) => `<div style="padding:7px 0">
+    <div class="between small" style="margin-bottom:6px"><span style="font-size:14.5px">${esc(a.name)}</span>
+      <span class="num ink2">${money(r.valueCents, { whole: true })} · <span class="${r.returnCents >= 0 ? 'good' : 'bad'}">${money(r.returnCents, { whole: true, sign: true })} (${pct(r.returnPct, 1, { sign: true })})</span></span></div>
+    <div style="width:${(Math.max(r.valueCents, r.investedCents) / max * 100).toFixed(1)}%">${splitBar(r.investedCents, r.returnCents, { tall: false })}</div>
+  </div>`).join('');
+}
+
+/** Put in vs returns over time, from the one-a-day snapshots the app records. */
+function historyChart(m, totIn, totRet, complete) {
+  const past = doc.history.filter(h => Number.isInteger(h.invIn) && h.date < m.today).map(h => ({ date: h.date, in: h.invIn, ret: h.invRet }));
+  const pts = complete ? [...past, { date: m.today, in: totIn, ret: totRet }] : past;
+  if (pts.length < 2) {
+    return '<p class="note" style="margin:0">Starts today: the app saves one point a day, so this chart fills in as you use it.</p>';
+  }
+  return chart({
+    type: 'lines', stacked: true, height: 170, label: 'What you put in and your returns over time',
+    series: [
+      { key: 'in', label: 'Put in', color: 'var(--s1)', area: true, areaOpacity: .14, points: pts.map(p => ({ x: p.date, y: p.in })) },
+      { key: 'ret', label: 'Returns', color: 'var(--s3)', area: true, areaOpacity: .24, points: pts.map(p => ({ x: p.date, y: Math.max(0, p.ret) })) },
+    ],
+    tooltip: ({ x }) => {
+      const p = pts.find(q => q.date === x);
+      return `<b>${esc(money(p.in + p.ret, { whole: true }))}</b>${esc(fmtDate(x, { year: true }))}<div class="k"><i style="background:var(--s1)"></i>${esc(money(p.in, { whole: true }))} put in</div><div class="k"><i style="background:var(--s3)"></i>${esc(money(p.ret, { whole: true, sign: true }))} returns</div>`;
+    },
+  });
+}
+
+/** Totals for the daily history point (only when every account's cost basis is known, so it's consistent). */
+export function investmentTotals(today) {
+  const rets = doc.accounts.filter(a => a.holdings.length).map(a => returnsFor(a, today));
+  if (!rets.length || rets.some(r => !r.known)) return null;
+  return { invIn: rets.reduce((s, r) => s + r.investedCents, 0), invRet: rets.reduce((s, r) => s + r.returnCents, 0) };
+}
+
+function returnsBlock(m, a) {
+  const r = returnsFor(a, m.today);
+  if (!r.known) {
+    return `<button class="btn small mt12" data-action="cost-basis" data-acct="${esc(a.id)}">${ICON.plus}Add cost basis to see your returns</button>`;
+  }
+  return `<div class="mt12">${splitBar(r.investedCents, r.returnCents)}
+    <div class="meter-legend"><span class="row-flex" style="gap:6px"><span class="dot" style="background:var(--s1)"></span>Put in ${money(r.investedCents)}</span>
+      <span class="row-flex" style="gap:6px;font-weight:600"><span class="dot" style="background:var(--s3)"></span><span class="${r.returnCents >= 0 ? 'good' : 'bad'}">${money(r.returnCents, { sign: true })} (${pct(r.returnPct, 1, { sign: true })})</span></span></div>
+    <div class="between small muted mt8"><span>${r.incomeCents ? `${money(r.incomeCents)} dividends ${r.gainCents < 0 ? '−' : '+'} ${money(Math.abs(r.gainCents))} price` : `${money(r.gainCents, { sign: true })} price gain`}</span>
+      <button class="link" style="font-size:13px" data-action="cost-basis" data-acct="${esc(a.id)}">Cost basis${ICON.chevR.replace('<svg', '<svg width="12" height="12" style="display:inline;vertical-align:-1px"')}</button></div>
+  </div>`;
+}
+
+/** Cost basis for every fund in one place, plus income earned before you started logging dividends. */
+function openCostSheet(m, acctId) {
+  const a = doc.accounts.find(x => x.id === acctId);
+  if (!a) return;
+  openSheet({
+    title: `${a.name} cost basis`, submitLabel: 'Save',
+    body: `
+      <p class="note" style="margin:4px 4px 12px">What you paid for each fund in total, from your brokerage. If it only shows a gain, cost basis = value − gain. From now on, buys and reinvested dividends you log keep it up to date.</p>
+      <div class="card">${a.holdings.map(h => {
+        const p = priceOf(h.ticker, doc.tickerMeta);
+        const v = p ? Math.round(h.shares * p.cents) : null;
+        return `<label class="field"><span>${esc(h.ticker)}${v != null ? ` · worth ${money(v, { mask: false })} now` : ''}</span>
+          <input name="cb_${esc(h.ticker)}" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${Number.isInteger(h.costCents) ? (h.costCents / 100).toFixed(2) : ''}"></label>`;
+      }).join('')}</div>
+      <label class="field"><span>Dividends & interest earned so far ($)</span>
+        <input name="income" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${a.incomeCents ? (a.incomeCents / 100).toFixed(2) : ''}">
+        <div class="hint">If your brokerage shows income earned, enter it — it counts as returns, not money you put in. Dividends you log in Waypoint are added on top.</div></label>
+      <p class="err" id="cb-err"></p>`,
+    onSubmit: form => {
+      const f = form.elements;
+      const err = msg => { $('#cb-err', form).textContent = msg; return false; };
+      const next = {};
+      for (const h of a.holdings) {
+        const raw = f['cb_' + h.ticker].value.trim();
+        if (!raw) { next[h.ticker] = undefined; continue; }
+        const c = parseCents(raw);
+        if (!(c >= 0)) return err(`Check the cost basis for ${h.ticker}.`);
+        next[h.ticker] = c;
+      }
+      const rawInc = f.income.value.trim();
+      const inc = rawInc ? parseCents(rawInc) : 0;
+      if (!(inc >= 0)) return err('Check the income amount.');
+      for (const h of a.holdings) { if (next[h.ticker] == null) delete h.costCents; else h.costCents = next[h.ticker]; }
+      if (inc > 0) a.incomeCents = inc; else delete a.incomeCents;
+      save();
+      toast('Cost basis saved');
+      rerender();
+    },
+  });
+}
+
+// ---------------------------------------------------------------- history
+/**
+ * Buys grouped by receipt. Purchases logged before batches existed are grouped by their transfer,
+ * or stand alone; their cash change comes from the transfer record when there is one.
+ */
+function buyBatches(acctId) {
+  const groups = new Map();
+  for (const p of doc.purchases.filter(x => x.accountId === acctId)) {
+    const key = p.batch || (p.contributionId ? `c:${p.contributionId}` : `p:${p.id}`);
+    if (!groups.has(key)) groups.set(key, { key, date: p.date, buys: [], contributionId: p.contributionId || null, cashDelta: p.batchCashDeltaCents });
+    groups.get(key).buys.push(p);
+  }
+  for (const g of groups.values()) {
+    if (!Number.isInteger(g.cashDelta)) {
+      const c = g.contributionId && doc.contributions.find(x => x.id === g.contributionId);
+      g.cashDelta = c ? (Number.isInteger(c.cashDeltaCents) ? c.cashDeltaCents : c.leftoverCents || 0) : 0;
+    }
+  }
+  return [...groups.values()];
+}
+
+/** Delete one logged receipt: its shares, cost basis and cash effect all come back out. */
+function deleteBatch(acctId, key) {
+  const a = doc.accounts.find(x => x.id === acctId);
+  const g = buyBatches(acctId).find(x => x.key === key);
+  if (!a || !g) return;
+  const what = g.buys.map(b => `${b.ticker} ${+b.shares.toFixed(4)} sh`).join(', ');
+  if (!confirm(`Delete this buy (${what})? Its shares and cost come out of ${a.name}.`)) return;
+  const r = undoBuys({ holdings: a.holdings, cash: a.cash, buys: g.buys, cashDeltaCents: g.cashDelta });
+  a.holdings = r.holdings;
+  a.cash = r.cash;
+  const ids = new Set(g.buys.map(b => b.id));
+  doc.purchases = doc.purchases.filter(p => !ids.has(p.id));
+  const c = g.contributionId && doc.contributions.find(x => x.id === g.contributionId);
+  if (c) {
+    c.buyIds = (c.buyIds || []).filter(id => !ids.has(id));
+    if (!c.buyIds.length) {
+      delete c.buyIds; delete c.leftoverCents; delete c.cashDeltaCents;
+      if (confirm(`Also un-mark the ${fmtDate(c.paycheck || c.date)} transfer of ${money(c.cents, { mask: false })} as sent?\n\nOK if it was a duplicate. Cancel keeps it as sent, waiting for you to log the buy again.`)) {
+        doc.contributions = doc.contributions.filter(x => x !== c);
+      } else {
+        c.pendingBuy = true;
+      }
+    }
+  }
+  save();
+  toast('Buy deleted');
+  rerender();
+}
+
+function deleteDividend(id) {
+  const d = doc.dividends.find(x => x.id === id);
+  if (!d || !confirm(`Delete the ${money(d.cents, { mask: false })} ${d.ticker || ''} dividend? ${d.shares ? `Its ${+Number(d.shares).toFixed(4)} reinvested shares come out too.` : 'Its cash comes out too.'}`)) return;
+  const a = doc.accounts.find(x => x.id === d.accountId);
+  if (a && d.ticker) {
+    const r = undoDividend({ holdings: a.holdings, cash: a.cash, ticker: d.ticker, cents: d.cents, shares: d.shares || 0 });
+    a.holdings = r.holdings;
+    a.cash = r.cash;
+  }
+  doc.dividends = doc.dividends.filter(x => x !== d);
+  save();
+  toast('Dividend deleted');
+  rerender();
+}
+
+function historyRow(m, a) {
+  const buys = buyBatches(a.id).length;
+  const divs = (doc.dividends || []).filter(d => d.accountId === a.id);
+  const pending = pendingBuys(a.id).length;
+  if (!buys && !divs.length && !pending) return '';
+  const last = [...doc.purchases.filter(p => p.accountId === a.id).map(p => p.date), ...divs.map(d => d.date)].sort().pop();
+  const year = Number(m.today.slice(0, 4));
+  const divYear = dividendsInYear(divs, year);
+  const parts = [buys && `${buys} buy${buys > 1 ? 's' : ''}`, divs.length && `${divs.length} dividend${divs.length > 1 ? 's' : ''}`, pending && `${pending} waiting`].filter(Boolean);
+  return `<button class="row" data-action="account-history" data-acct="${esc(a.id)}">
+    <span class="row-main"><span class="row-title" style="display:block">History</span>
+      <span class="row-sub" style="display:block">${esc(parts.join(' · '))}${last ? ` · last ${esc(fmtDate(last))}` : ''}</span></span>
+    <span class="row-end">${divYear ? `<span class="v good" style="display:block">${money(divYear)}</span><span class="s" style="display:block">dividends ${year}</span>` : '<span class="chev">' + ICON.chevR + '</span>'}</span>
+  </button>`;
+}
+
+/** Everything that changed this account's shares or cash, newest first — each one deletable. */
+function openHistorySheet(m, acctId) {
+  const a = doc.accounts.find(x => x.id === acctId);
+  if (!a) return;
+  const body = () => {
+    const items = [
+      ...buyBatches(acctId).map(g => ({ kind: 'buy', date: g.date, g })),
+      ...(doc.dividends || []).filter(d => d.accountId === acctId).map(d => ({ kind: 'div', date: d.date, d })),
+      ...pendingBuys(acctId).map(c => ({ kind: 'wait', date: c.date, c })),
+    ].sort((x, y) => y.date.localeCompare(x.date));
+    const del = (attrs) => `<button type="button" class="icon-btn" ${attrs} aria-label="Delete" style="width:32px;height:32px;color:var(--muted)">${ICON.trash}</button>`;
+    const row = it => {
+      if (it.kind === 'buy') {
+        const g = it.g;
+        const c = g.contributionId && doc.contributions.find(x => x.id === g.contributionId);
+        const cost = g.buys.reduce((s, b) => s + b.costCents, 0);
+        return `<div class="row"><span class="avatar">🛒</span>
+          <span class="row-main"><span class="row-title" style="display:block">Bought ${esc(g.buys.map(b => `${b.ticker} ${+b.shares.toFixed(4)}`).join(' · '))}</span>
+            <span class="row-sub" style="display:block">${esc(fmtDate(g.date, { year: true }))}${c ? ` · ${esc(fmtDate(c.paycheck || c.date))} paycheck transfer` : ' · from cash in the account'}</span></span>
+          <span class="row-end"><span class="v">${money(cost, { mask: false })}</span></span>${del(`data-del-batch="${esc(g.key)}"`)}</div>`;
+      }
+      if (it.kind === 'div') {
+        const d = it.d;
+        return `<div class="row"><span class="avatar">🌱</span>
+          <span class="row-main"><span class="row-title" style="display:block">Dividend${d.ticker ? ` · ${esc(d.ticker)}` : ''}</span>
+            <span class="row-sub" style="display:block">${esc(fmtDate(d.date, { year: true }))}${d.shares ? ` · +${+Number(d.shares).toFixed(4)} sh reinvested` : ' · paid as cash'}</span></span>
+          <span class="row-end"><span class="v good">${money(d.cents, { mask: false })}</span></span>${del(`data-del-div="${esc(d.id)}"`)}</div>`;
+      }
+      const c = it.c;
+      return `<div class="row"><span class="avatar">⏳</span>
+        <span class="row-main"><span class="row-title" style="display:block">Transfer waiting to be logged</span>
+          <span class="row-sub" style="display:block">${esc(fmtDate(c.date, { year: true }))} · ${esc(fmtDate(c.paycheck || c.date))} paycheck</span></span>
+        <span class="row-end"><span class="v">${money(c.cents, { mask: false })}</span></span>${del(`data-del-wait="${esc(c.id)}"`)}</div>`;
+    };
+    return `
+      <div class="group-h">Shares now — compare with your brokerage</div>
+      <div class="card">${a.holdings.map(h => `<div class="between" style="padding:4px 0"><span>${esc(h.ticker)}</span><span class="num">${shares(h.shares)} sh</span></div>`).join('')}
+        <div class="between" style="padding:4px 0"><span class="muted">Cash</span><span class="num">${money(a.cash || 0)}</span></div>
+        <p class="note" style="margin:8px 0 0">If a number here is higher than your brokerage shows, look below for a buy or dividend logged twice and delete the extra one.</p></div>
+      <div class="group-h">History</div>
+      <div class="card flush"><div class="rows" style="margin:0">${items.map(row).join('') || '<div class="empty">Nothing logged yet.</div>'}</div></div>
+      <p class="note mt12">Deleting a buy or dividend takes its shares, cost basis and cash back out. Deleting a waiting transfer un-marks it as sent.</p>`;
+  };
+  openSheet({
+    title: `${a.name} history`, body: body(), live: body,
+    onMount: root => root.addEventListener('click', e => {
+      const b = e.target.closest('[data-del-batch]'), d = e.target.closest('[data-del-div]'), w = e.target.closest('[data-del-wait]');
+      if (b) deleteBatch(acctId, b.dataset.delBatch);
+      else if (d) deleteDividend(d.dataset.delDiv);
+      else if (w) {
+        const c = doc.contributions.find(x => x.id === w.dataset.delWait);
+        if (c && confirm(`Un-mark the ${money(c.cents, { mask: false })} transfer as sent?`)) { removeContribution(c); save(); toast('Transfer removed'); rerender(); }
+      }
+    }),
+  });
+}
+
+// ---------------------------------------------------------------- log a buy
+/**
+ * What you bought, from the brokerage receipt. Opened when you mark a transfer to an investment
+ * account as sent (pre-filled from your target mix), or from the account's Buy button
+ * (spending cash already in the account).
+ */
+export function openBuySheet(m, acctId, contribId = null) {
+  const a = doc.accounts.find(x => x.id === acctId);
+  if (!a) return;
+  const c = contribId ? doc.contributions.find(x => x.id === contribId) : null;
+  // From the account's Buy button: the money is usually a paycheck's transfer (maybe sent early).
+  // Pick it here and that transfer is marked as sent, so the plan doesn't ask for it again.
+  const sources = c ? [] : openTransfersInto(m, a);
+  const firstSource = sources.find(s => s.date <= addDays(m.today, 16)) || null;
+  let sent = c ? c.cents : firstSource ? firstSource.leftCents : 0;
+  const positions = a.holdings.map(h => { const p = priceOf(h.ticker, doc.tickerMeta); return p ? { ticker: h.ticker, valueCents: Math.round(h.shares * p.cents) } : null; }).filter(Boolean);
+  let rows = [];
+  if (sent > 0 && a.targets?.length) {
+    rows = rebalance({ positions, sleeves: a.targets, newCashCents: sent }).rows.filter(r => r.investCents > 0).map(r => ({ ticker: r.ticker, cost: r.investCents }));
+  } else if (sent > 0) {
+    const top = [...positions].sort((x, y) => y.valueCents - x.valueCents)[0]?.ticker || a.holdings[0]?.ticker;
+    if (top) rows = [{ ticker: top, cost: sent }];
+  }
+  rows = rows.map(r => { const p = priceOf(r.ticker, doc.tickerMeta); return { ...r, shares: p ? (r.cost / p.cents).toFixed(4) : '' }; });
+  while (rows.length < 3) rows.push({ ticker: '', cost: 0, shares: '' });
+  const tickers = [...new Set([...a.holdings.map(h => h.ticker), ...(a.targets || []).flatMap(s => s.tickers)])];
+  const bucket = c ? m.bucketById[c.bucketId] : null;
+  const sourceLabel = s => `${fmtDate(s.date)} paycheck · ${money(s.leftCents, { mask: false })}${s.partial ? ' left' : ''} to ${m.bucketById[s.bucketId]?.label}`;
+
+  openSheet({
+    title: c ? 'What did you buy?' : `Buy in ${a.name}`,
+    submitLabel: 'Save',
+    body: `
+      <p class="note" style="margin:4px 4px 12px">${c
+        ? `${money(sent, { mask: false })} sent to ${esc(bucket?.label || a.name)} on ${esc(fmtDate(c.date))}. Enter the shares and cost from your brokerage’s receipt — the rows below are a suggestion${a.targets?.length ? ' from your target mix' : ''} at today’s price.`
+        : 'Enter the shares and cost from your brokerage’s receipt.'}</p>
+      ${c ? '' : `<label class="field"><span>Paid with</span><select name="source">
+          ${sources.map(s => `<option value="${esc(s.key)}" ${s === firstSource ? 'selected' : ''}>${esc(sourceLabel(s))}</option>`).join('')}
+          <option value="" ${firstSource ? '' : 'selected'}>Cash already in the account${a.cash ? ` (${money(a.cash, { mask: false })})` : ''}</option>
+        </select><div class="hint" id="buy-src-hint"></div></label>
+        <label class="field" id="buy-moved" hidden><span>Moved into the account ($)</span><input name="moved" inputmode="decimal" autocomplete="off" value="${firstSource ? (firstSource.leftCents / 100).toFixed(2) : ''}"></label>`}
+      <div class="card" style="padding:14px">
+        <div class="amount-grid" style="grid-template-columns:1fr 1fr 1fr"><span class="h">Fund</span><span class="h" style="text-align:right">Shares</span><span class="h" style="text-align:right">Cost ($)</span>
+        ${rows.map((r, i) => `<input name="tk_${i}" list="buy-tickers" autocapitalize="characters" autocomplete="off" placeholder="—" value="${esc(r.ticker)}" style="text-align:left">
+          <input name="sh_${i}" inputmode="decimal" autocomplete="off" placeholder="0.0000" value="${esc(r.shares)}">
+          <input name="co_${i}" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${r.cost ? (r.cost / 100).toFixed(2) : ''}">`).join('')}
+        </div>
+        <datalist id="buy-tickers">${tickers.map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+      </div>
+      <div class="small ink2" id="buy-sum" style="margin:0 4px 12px"></div>
+      <label class="field"><span>Trade date</span><input name="tradeDate" type="date" max="${m.today}" value="${esc(c && c.date < m.today ? c.date : m.today)}"></label>
+      <p class="err" id="buy-err"></p>
+      ${c ? '<button type="button" class="btn block" id="buy-later">Log it later</button><p class="note" style="text-align:center">Until you log it, the transfer counts as cash in the account.</p>' : ''}`,
+    onMount: (root, sheet) => {
+      const f = sheet.form.elements;
+      const source = () => (f.source ? sources.find(s => s.key === f.source.value) || null : null);
+      const syncSource = fill => {
+        if (!f.source) return;
+        const s = source();
+        $('#buy-moved', root).hidden = !s;
+        if (s && fill) f.moved.value = (s.leftCents / 100).toFixed(2);
+        $('#buy-src-hint', root).textContent = s
+          ? `Marks this transfer as sent in your plan${s.date > m.today ? ' — early, before payday' : ''}.`
+          : sources.length ? 'Not from a paycheck: your plan still expects those transfers.' : 'Uses money that’s already sitting in the account.';
+      };
+      f.source?.addEventListener('change', () => { syncSource(true); sum(); });
+      const sum = () => {
+        if (f.source) { const s = source(), mv = parseCents(f.moved.value); sent = s && Number.isFinite(mv) && mv > 0 ? mv : 0; }
+        const paid = !!(c || source());
+        let spent = 0;
+        const after = {};
+        for (let i = 0; i < rows.length; i++) {
+          const v = parseCents(f['co_' + i].value || '0');
+          if (Number.isFinite(v)) spent += v;
+          const t = normTicker(f['tk_' + i].value), sh = parseShares(f['sh_' + i].value);
+          if (t && sh > 0) after[t] = (after[t] ?? (a.holdings.find(h => h.ticker === t)?.shares || 0)) + sh;
+        }
+        const left = sent - spent;
+        $('#buy-sum', root).innerHTML = esc(paid
+          ? `Spent ${money(spent, { mask: false })} of ${money(sent, { mask: false })}${left > 0 ? ` · ${money(left, { mask: false })} stays as cash` : left < 0 ? ` · ${money(-left, { mask: false })} comes from cash already in the account` : ''}`
+          : `Spent ${money(spent, { mask: false })} from the account’s cash`)
+          // Catch double counts before saving: the totals should match your brokerage's quantity after the trade.
+          + (Object.keys(after).length ? `<div class="mt8">After saving: <strong>${esc(Object.entries(after).map(([t, n]) => `${t} ${+n.toFixed(4)} sh`).join(' · '))}</strong> — should match your brokerage.</div>` : '');
+      };
+      root.addEventListener('input', sum);
+      syncSource(false);
+      sum();
+      $('#buy-later', root)?.addEventListener('click', () => { sheet.close(); toast('Saved — log the buy from Invest when it fills'); });
+    },
+    onSubmit: form => {
+      const f = form.elements;
+      const err = msg => { $('#buy-err', form).textContent = msg; return false; };
+      const buys = [];
+      for (let i = 0; i < rows.length; i++) {
+        const raw = [f['tk_' + i].value, f['sh_' + i].value, f['co_' + i].value].map(s => s.trim());
+        if (!raw.some(Boolean)) continue;
+        const t = normTicker(raw[0]), sh = parseShares(raw[1]), co = parseCents(raw[2]);
+        if (!t) return err(`Row ${i + 1}: enter the fund’s ticker.`);
+        if (!(sh > 0)) return err(`${t}: enter the shares from the receipt.`);
+        if (!(co > 0)) return err(`${t}: enter what it cost.`);
+        buys.push({ ticker: t, shares: sh, costCents: co });
+      }
+      if (!buys.length) return err('Enter at least one fund — or tap “Log it later”.');
+      const tradeDate = f.tradeDate.value;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate) || tradeDate > m.today) return err('Pick the trade date from the receipt.');
+      // Paid with a paycheck's transfer: record that transfer as sent, then file the buy under it.
+      const src = f.source ? sources.find(s => s.key === f.source.value) || null : null;
+      let paidBy = c;
+      if (src) {
+        const moved = parseCents(f.moved.value);
+        if (!(moved > 0)) return err('Enter how much you moved into the account for this buy.');
+        sent = moved;
+        paidBy = addSent(src.date, src.bucketId, moved);
+      }
+      // A few cents over the transfer is fine — it came from spare cash already in the account.
+      const r = applyBuys({ holdings: a.holdings, cash: a.cash, buys, sentCents: sent });
+      a.holdings = r.holdings;
+      a.cash = r.cash;
+      // One receipt = one batch, so History can delete it as a unit and restore cash exactly.
+      const batch = newId('k');
+      const ids = buys.map(b => {
+        const id = newId('b');
+        doc.purchases.push({ id, batch, batchCashDeltaCents: r.cashDeltaCents, date: tradeDate, accountId: a.id, ticker: b.ticker, shares: b.shares, costCents: b.costCents, ...(paidBy ? { contributionId: paidBy.id } : {}) });
+        return id;
+      });
+      if (paidBy) {
+        Object.assign(paidBy, { pendingBuy: false, buyIds: ids, leftoverCents: r.leftoverCents, cashDeltaCents: r.cashDeltaCents });
+        if (tradeDate < paidBy.date) paidBy.date = tradeDate; // the money had clearly moved by the trade date
+      }
+      save();
+      toast(`Logged ${buys.map(b => `${b.ticker} +${+b.shares.toFixed(4)}`).join(', ')}${src ? ` · ${fmtDate(src.date)} transfer marked as sent` : ''}`);
+      rerender();
+    },
+  });
+}
+
+// ---------------------------------------------------------------- log dividends
+/** Dividend reinvestments from brokerage receipts — for the monthly check, or one account any time. */
+export function openDividendSheet(m, { month = null, acctId = null } = {}) {
+  const rows = acctId
+    ? doc.accounts.filter(a => a.id === acctId).flatMap(a => a.holdings.filter(h => h.shares > 0).map(h => ({ accountId: a.id, accountName: a.name, ticker: h.ticker })))
+    : fundsDue({ accounts: doc.accounts, tickerMeta: doc.tickerMeta, month });
+  openSheet({
+    title: month ? `${fmtMonth(month, { year: false })} dividends` : 'Log a dividend',
+    submitLabel: 'Save',
+    body: `
+      <p class="note" style="margin:4px 4px 12px">From your brokerage’s dividend receipts: the amount, and the shares it bought if it was reinvested. Leave shares empty if it was paid as cash, and leave a fund blank if it didn’t pay.</p>
+      ${rows.map((r, i) => `<div class="card" style="padding:14px">
+        <div class="between"><strong>${esc(r.ticker)}</strong><span class="small muted">${esc(r.accountName)} · ${esc(FREQ_LABEL[divFreq(r.ticker, doc.tickerMeta)])}</span></div>
+        <div class="grid2 mt8">
+          <label class="field mb0"><span>Amount ($)</span><input name="amt_${i}" inputmode="decimal" autocomplete="off" placeholder="0.00"></label>
+          <label class="field mb0"><span>Shares reinvested</span><input name="sh_${i}" inputmode="decimal" autocomplete="off" placeholder="0.0000"></label>
+        </div></div>`).join('') || '<div class="empty">No holdings here yet.</div>'}
+      <p class="err" id="div-err"></p>
+      ${month ? '<button type="button" class="btn block" id="div-none">Nothing was paid this month</button>' : ''}`,
+    onMount: (root, sheet) => {
+      $('#div-none', root)?.addEventListener('click', () => {
+        doc.dividendChecks[month] = true;
+        save(); sheet.close(); toast('Dividend check done'); rerender();
+      });
+    },
+    onSubmit: form => {
+      const f = form.elements;
+      const err = msg => { $('#div-err', form).textContent = msg; return false; };
+      const entries = [];
+      for (let i = 0; i < rows.length; i++) {
+        const a = f['amt_' + i].value.trim(), s = f['sh_' + i].value.trim();
+        if (!a && !s) continue;
+        const cents = parseCents(a);
+        if (!(cents > 0)) return err(`${rows[i].ticker}: enter the dividend amount.`);
+        const sh = s ? parseShares(s) : 0;
+        if (!(sh >= 0)) return err(`${rows[i].ticker}: check the shares.`);
+        entries.push({ ...rows[i], cents, shares: sh });
+      }
+      if (!entries.length) return err(month ? 'Enter at least one dividend, or tap “Nothing was paid this month”.' : 'Enter the dividend amount.');
+      for (const e of entries) {
+        const acct = doc.accounts.find(x => x.id === e.accountId);
+        const r = applyDividend({ holdings: acct.holdings, cash: acct.cash, ticker: e.ticker, cents: e.cents, shares: e.shares });
+        acct.holdings = r.holdings;
+        acct.cash = r.cash;
+        const paidOn = month && m.today.slice(0, 7) > month ? monthEnd(month + '-01') : m.today;
+        doc.dividends.push({ id: newId('d'), date: paidOn, month: month || m.today.slice(0, 7), accountId: e.accountId, ticker: e.ticker, cents: e.cents, shares: e.shares || undefined });
+      }
+      if (month) doc.dividendChecks[month] = true;
+      save();
+      toast(`Logged ${money(entries.reduce((s, e) => s + e.cents, 0), { mask: false })} in dividends`);
+      rerender();
+    },
+  });
+}
+
+function rebalanceBox(m, a, positions, bucket) {
+  ui.rebal = ui.rebal || {};
+  let amount = ui.rebal[a.id];
+  let hint = '';
+  if (!Number.isInteger(amount) && bucket) {
+    // Default: what the plan sends this bucket over the next two paychecks that haven't been sent yet.
+    amount = 0;
+    let counted = 0;
+    for (const pd of m.upcoming) {
+      if (counted === 2) break;
+      const l = openLines(m.planFor(pd).lines).find(x => x.bucketId === bucket.id);
+      if (!l) continue;
+      amount += l.leftCents;
+      counted++;
+    }
+    hint = amount ? 'your next two transfers here' : '';
+  }
+  amount = amount || 0;
+  const r = amount > 0 ? rebalance({ positions, sleeves: a.targets, newCashCents: amount }) : null;
+  return `<div style="background:var(--surface-2);border-radius:14px;padding:12px 14px;margin:10px 0 6px">
+    <div class="between"><span style="font-weight:650">Next contribution</span>
+      <button class="text-btn strong" style="height:auto;padding:0" data-action="rebal-amount" data-acct="${esc(a.id)}">${amount ? money(amount, { mask: false }) : 'Set amount'}${ICON.chevR.replace('<svg', '<svg width="14" height="14" style="display:inline;vertical-align:-2px"')}</button></div>
+    ${hint ? `<div class="small muted">${esc(hint)}</div>` : ''}
+    ${r ? `<div class="legend" style="margin-top:6px">${r.rows.filter(x => x.investCents > 0).map(x => {
+      const p = priceOf(x.ticker, doc.tickerMeta);
+      return `<div class="legend-row" style="border-color:var(--hairline)"><span class="lbl">Buy ${esc(x.ticker)}<small>${esc(x.sleeve)}${p ? ` · ≈ ${(x.investCents / p.cents).toFixed(3)} sh` : ''}</small></span><span class="val">${money(x.investCents, { mask: false })}<small>→ ${pct(x.afterPct, 1)}</small></span></div>`;
+    }).join('')}</div><p class="note" style="margin:6px 0 0">Fills the most underweight funds first. Nothing gets sold${a.targets.some(s => s.prefer) ? `; new ${esc(a.targets.filter(s => s.prefer).map(s => s.tickers.join('/')).join(', '))} money goes to ${esc(a.targets.filter(s => s.prefer).map(s => s.prefer).join(', '))}` : ''}.</p>` : ''}
+  </div>`;
+}
+
+// ---------------------------------------------------------------- sheets
+function openHoldingSheet(m, acctId, ticker) {
+  const a = doc.accounts.find(x => x.id === acctId);
+  if (!a) return;
+  const h = ticker ? a.holdings.find(x => x.ticker === ticker) : null;
+  const meta = (h && doc.tickerMeta[h.ticker]) || {};
+  const freq = h ? divFreq(h.ticker, doc.tickerMeta) : 'quarterly';
+  openSheet({
+    title: h ? h.ticker : `Add to ${a.name}`,
+    submitLabel: 'Save',
+    body: `
+      <label class="field"><span>Ticker</span><input name="ticker" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="15" placeholder="e.g. VOO" value="${esc(h?.ticker || '')}"></label>
+      <label class="field"><span>Shares</span><input name="shares" inputmode="decimal" placeholder="0" value="${h ? h.shares : ''}">
+        ${h ? '<div class="hint">For a purchase or a dividend, use Buy or Dividend on the account instead — this is for corrections.</div>' : ''}</label>
+      <label class="field"><span>Pays dividends</span><select name="divFreq">
+        <option value="monthly" ${freq === 'monthly' ? 'selected' : ''}>Monthly</option>
+        <option value="quarterly" ${freq === 'quarterly' ? 'selected' : ''}>Quarterly (Mar, Jun, Sep, Dec)</option>
+        <option value="none" ${freq === 'none' ? 'selected' : ''}>Doesn’t pay</option></select>
+        <div class="hint">Decides when the monthly dividend check asks about this fund.</div></label>
+      <label class="check"><input type="checkbox" name="manual" ${Number.isFinite(meta.manual) ? 'checked' : ''}> No live quote (e.g. a 401(k) trust fund) — I’ll enter the price</label>
+      <label class="field" id="h-price" ${Number.isFinite(meta.manual) ? '' : 'hidden'}><span>Price per share</span><input name="price" inputmode="decimal" placeholder="0.00" value="${Number.isFinite(meta.manual) ? meta.manual : ''}"></label>
+      <label class="field"><span>Name (optional)</span><input name="label" maxlength="60" placeholder="e.g. Vanguard S&amp;P 500 ETF" value="${esc(meta.label || '')}"></label>
+      <p class="note">Price, name and dividend schedule are shared by this ticker in every account.</p>
+      <p class="err" id="h-err"></p>
+      ${h ? `<button type="button" class="btn danger block mt16" id="h-del">${ICON.trash}Remove ${esc(h.ticker)}</button>` : ''}`,
+    onMount: (root, sheet) => {
+      const f = sheet.form.elements;
+      f.manual.addEventListener('change', () => { $('#h-price', root).hidden = !f.manual.checked; });
+      f.ticker.addEventListener('change', () => {
+        const t = normTicker(f.ticker.value);
+        if (t) f.ticker.value = t;
+        const mm = doc.tickerMeta[t];
+        if (!h && mm?.label && !f.label.value) f.label.value = mm.label;
+        if (!h && t) f.divFreq.value = divFreq(t, doc.tickerMeta);
+      });
+      $('#h-del', root)?.addEventListener('click', () => {
+        if (!confirm(`Remove ${h.ticker} from ${a.name}?`)) return;
+        a.holdings = a.holdings.filter(x => x !== h);
+        save(); sheet.close(); rerender();
+      });
+      if (!h) setTimeout(() => f.ticker.focus(), 350);
+    },
+    onSubmit: form => {
+      const f = form.elements;
+      const err = msg => { $('#h-err', form).textContent = msg; return false; };
+      const t = normTicker(f.ticker.value);
+      if (!t) return err('Enter a ticker like VOO.');
+      const sh = parseShares(f.shares.value);
+      if (!Number.isFinite(sh) || sh < 0) return err('Enter how many shares you own.');
+      if (t !== h?.ticker && a.holdings.some(x => x.ticker === t)) return err(`${t} is already in ${a.name}.`);
+      let manual;
+      if (f.manual.checked) {
+        manual = Number(String(f.price.value).replace(/[$,\s]/g, ''));
+        if (!Number.isFinite(manual) || manual < 0) return err('Enter the price per share.');
+      }
+      if (h) { h.ticker = t; h.shares = sh; } else a.holdings.push({ ticker: t, shares: sh });
+      const meta2 = { ...(doc.tickerMeta[t] || {}) };
+      if (manual != null) meta2.manual = manual; else delete meta2.manual;
+      const label = f.label.value.trim();
+      if (label) meta2.label = label; else delete meta2.label;
+      if (f.divFreq.value === (DEFAULT_DIV_FREQ[t] || 'quarterly')) delete meta2.divFreq; else meta2.divFreq = f.divFreq.value;
+      doc.tickerMeta[t] = meta2;
+      save();
+      window.dispatchEvent(new CustomEvent('ledger:render', { detail: { refreshPrices: manual == null ? [t] : [] } }));
+    },
+  });
+}
+
+function openCashSheet(acctId) {
+  const a = doc.accounts.find(x => x.id === acctId);
+  openSheet({
+    title: `Cash in ${a.name}`, submitLabel: 'Save',
+    body: `<div class="amount-input"><span>$</span><input name="amount" inputmode="decimal" placeholder="0.00" value="${a.cash ? (a.cash / 100).toFixed(2) : ''}"></div><p class="note" style="text-align:center">Money in the account that isn’t invested yet.</p><p class="err" id="c-err"></p>`,
+    onSubmit: form => {
+      const raw = form.elements.amount.value.trim();
+      const c = raw === '' ? 0 : parseCents(raw);
+      if (!Number.isFinite(c) || c < 0) { $('#c-err', form).textContent = 'Enter an amount.'; return false; }
+      a.cash = c; save(); rerender();
+    },
+  });
+}
+
+function openAccountSheet(m, acctId) {
+  const a = acctId ? doc.accounts.find(x => x.id === acctId) : null;
+  const linked = a ? m.buckets.find(b => b.account === a.id) : null;
+  const sleeves = a?.targets?.length ? a.targets : [];
+  const sleeveRow = (s, i) => `<div class="grid2" data-sleeve="${i}" style="grid-template-columns:1.2fr 1fr 64px;align-items:end;margin-bottom:8px">
+      <label class="field mb0"><span>${i === 0 ? 'Funds' : ''}</span><input name="tk${i}" placeholder="VOO" value="${esc(s.tickers.join(', '))}" autocapitalize="characters"></label>
+      <label class="field mb0"><span>${i === 0 ? 'Label' : ''}</span><input name="lb${i}" placeholder="S&amp;P 500" value="${esc(s.label || '')}"></label>
+      <label class="field mb0"><span>${i === 0 ? '%' : ''}</span><input name="pc${i}" inputmode="decimal" value="${s.pct ?? ''}"></label>
+    </div>`;
+  const rowsN = Math.max(4, sleeves.length + 1);
+  // Buckets without an account of their own whose money could be sitting in this one.
+  const carveable = m.buckets.filter(b => b.kind !== 'expense' && b.kind !== 'pretax' && !b.account);
+  openSheet({
+    title: a ? a.name : 'New account', submitLabel: 'Save',
+    body: `
+      <label class="field"><span>Name</span><input name="name" maxlength="40" value="${esc(a?.name || '')}" placeholder="e.g. Fidelity"></label>
+      <label class="field"><span>Counts as bucket</span><select name="bucket"><option value="">Not linked (not in net worth)</option>${m.buckets.filter(b => b.kind !== 'expense').map(b => `<option value="${esc(b.id)}" ${linked?.id === b.id ? 'selected' : ''} ${b.account && b.account !== a?.id ? 'disabled' : ''}>${esc(b.label)}${b.account && b.account !== a?.id ? ' (linked elsewhere)' : ''}</option>`).join('')}</select>
+        <div class="hint">When linked and the account has holdings, its live value becomes that bucket’s balance.</div></label>
+      ${carveable.length ? `<div class="field"><span>This account also holds money for</span>
+        ${carveable.map(b => `<label class="check" style="margin:2px 0 6px"><input type="checkbox" name="held_${esc(b.id)}" ${b.heldIn && b.heldIn === a?.id ? 'checked' : ''}> ${esc(b.label)}</label>`).join('')}
+        <div class="hint">e.g. a travel fund kept in the same account. Its balance is taken out of this account’s bucket so nothing counts twice.</div></div>` : ''}
+      <div class="group-h">Target mix (optional)</div>
+      ${Array.from({ length: rowsN }, (_, i) => sleeveRow(sleeves[i] || { tickers: [], label: '', pct: '' }, i)).join('')}
+      <p class="note">Several funds in one row share a target (e.g. “QQQ, QQQM”); new money goes to the last one listed. Percents should add to 100.</p>
+      <p class="err" id="a-err"></p>
+      ${a ? `<button type="button" class="btn danger block mt16" id="a-del">${ICON.trash}Delete account</button>` : ''}`,
+    onMount: (root, sheet) => {
+      $('#a-del', root)?.addEventListener('click', () => {
+        if (!confirm(`Delete ${a.name} and its holdings?`)) return;
+        doc.accounts = doc.accounts.filter(x => x !== a);
+        for (const b of doc.config.buckets) {
+          if (b.account === a.id) delete b.account;
+          if (b.heldIn === a.id) delete b.heldIn;
+        }
+        save(); sheet.close(); rerender();
+      });
+    },
+    onSubmit: form => {
+      const f = form.elements;
+      const err = msg => { $('#a-err', form).textContent = msg; return false; };
+      const name = f.name.value.trim();
+      if (!name) return err('Give the account a name.');
+      const targets = [];
+      for (let i = 0; i < rowsN; i++) {
+        const tickers = f['tk' + i].value.split(/[,\s]+/).map(normTicker).filter(Boolean);
+        if (!tickers.length) continue;
+        const p = Number(f['pc' + i].value);
+        if (!Number.isFinite(p) || p <= 0) return err(`Enter a percent for ${tickers.join(', ')}.`);
+        targets.push({ label: f['lb' + i].value.trim(), tickers, pct: p, ...(tickers.length > 1 ? { prefer: tickers[tickers.length - 1] } : {}) });
+      }
+      const total = targets.reduce((s, x) => s + x.pct, 0);
+      if (targets.length && Math.abs(total - 100) > 0.01) return err(`Target percents add to ${total}%, not 100%.`);
+      const acct = a || { id: newId('a'), cash: 0, holdings: [] };
+      acct.name = name;
+      acct.targets = targets;
+      if (!a) doc.accounts.push(acct);
+      for (const b of doc.config.buckets) if (b.account === acct.id) delete b.account;
+      if (f.bucket.value) doc.config.buckets.find(b => b.id === f.bucket.value).account = acct.id;
+      for (const b of doc.config.buckets) {
+        const box = f['held_' + b.id];
+        if (!box) continue;
+        if (box.checked && b.id !== f.bucket.value) b.heldIn = acct.id;
+        else if (b.heldIn === acct.id) delete b.heldIn;
+      }
+      save(); rerender();
+    },
+  });
+}
+
+export const investActions = {
+  'cost-basis': (el, m) => openCostSheet(m, el.dataset.acct),
+  'edit-invest-goal': () => openGoalSheet(),
+  'log-buy': (el, m) => openBuySheet(m, el.dataset.acct, el.dataset.contrib || null),
+  'log-dividend': (el, m) => openDividendSheet(m, { acctId: el.dataset.acct }),
+  'dividend-check': (el, m) => openDividendSheet(m, { month: el.dataset.month }),
+  'account-history': (el, m) => openHistorySheet(m, el.dataset.acct),
+  'add-holding': (el, m) => openHoldingSheet(m, el.dataset.acct, null),
+  'edit-holding': (el, m) => openHoldingSheet(m, el.dataset.acct, el.dataset.ticker),
+  'edit-cash': el => openCashSheet(el.dataset.acct),
+  'edit-account': (el, m) => openAccountSheet(m, el.dataset.id),
+  'add-account': (el, m) => openAccountSheet(m, null),
+  'rebal-amount': el => {
+    const id = el.dataset.acct;
+    openSheet({
+      title: 'Amount to invest', submitLabel: 'Done',
+      body: `<div class="amount-input"><span>$</span><input name="amount" inputmode="decimal" placeholder="0.00" value="${ui.rebal?.[id] ? (ui.rebal[id] / 100).toFixed(2) : ''}"></div><p class="note" style="text-align:center">Leave empty to use what your plan sends here.</p>`,
+      onMount: (root, sheet) => setTimeout(() => sheet.form.elements.amount.focus(), 350),
+      onSubmit: form => {
+        const raw = form.elements.amount.value.trim();
+        ui.rebal = ui.rebal || {};
+        if (!raw) delete ui.rebal[id]; else { const c = parseCents(raw); if (Number.isFinite(c) && c > 0) ui.rebal[id] = c; }
+        saveUi(); rerender();
+      },
+    });
+  },
+};
